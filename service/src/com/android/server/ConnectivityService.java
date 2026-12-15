@@ -490,6 +490,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
         implements BroadcastReceiveHelper.Delegate {
     private static final String TAG = ConnectivityService.class.getSimpleName();
 
+    // Matches Settings.Secure.VPN_ENFORCE_DNS on the platform.
+    private static final String VPN_ENFORCE_DNS = "vpn_enforce_dns";
+
     private static final String DIAG_ARG = "--diag";
     public static final String SHORT_ARG = "--short";
     private static final String NETWORK_ARG = "networks";
@@ -1050,6 +1053,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * obj = ProxyInfo
      */
     private static final int EVENT_GLOBAL_PROXY_CHANGED = 66;
+
+    /** A VPN Private DNS setting or user restriction changed. */
+    private static final int EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED = 67;
 
     /**
      * Argument for {@link #EVENT_PROVISIONING_NOTIFICATION} to indicate that the notification
@@ -2715,6 +2721,14 @@ public class ConnectivityService extends IConnectivityManager.Stub
         for (Uri uri : DnsManager.getPrivateDnsSettingsUris()) {
             mSettingsObserver.observe(uri, EVENT_PRIVATE_DNS_SETTINGS_CHANGED);
         }
+        mSettingsObserver.observeForAllUsers(Settings.Secure.getUriFor(VPN_ENFORCE_DNS),
+                EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED);
+        mUserAllContext.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                mHandler.sendEmptyMessage(EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED);
+            }
+        }, new IntentFilter(UserManager.ACTION_USER_RESTRICTIONS_CHANGED), null, mHandler);
     }
 
     private synchronized int nextNetworkRequestId() {
@@ -5575,7 +5589,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     break;
                 }
                 case EVENT_PRIVATE_DNS_CONFIG_RESOLVED: {
-                    if (nai == null) break;
+                    if (nai == null || shouldDisablePrivateDnsForVpn(nai)) break;
 
                     updatePrivateDns(nai, (PrivateDnsConfig) msg.obj);
                     break;
@@ -5924,10 +5938,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
-    private void handlePrivateDnsSettingsChanged() {
+    private void handlePrivateDnsSettingsChanged(boolean vpnOnly) {
         final PrivateDnsConfig cfg = mDnsManager.getPrivateDnsConfig();
 
         forEachNetworkAgentInfo(nai -> {
+            if (vpnOnly && (!nai.isVPN() || !nai.everConnected())) return;
             handlePerNetworkPrivateDnsConfig(nai, cfg);
             if (networkRequiresPrivateDnsValidation(nai)) {
                 handleUpdateLinkProperties(nai, new LinkProperties(nai.linkProperties));
@@ -5935,20 +5950,55 @@ public class ConnectivityService extends IConnectivityManager.Stub
         });
     }
 
+    private boolean shouldDisablePrivateDnsForVpn(NetworkAgentInfo nai) {
+        if (!nai.isVPN() || !nai.everConnected()) return false;
+
+        final UserHandle user = getVpnPrivateDnsUser(nai.networkCapabilities);
+        if (user == null) return false;
+        final ContentResolver resolver = mContext.createContextAsUser(user, 0).getContentResolver();
+        return Settings.Secure.getInt(resolver, VPN_ENFORCE_DNS, 0) == 1
+                && !mUserManager.hasUserRestrictionForUser(
+                        UserManager.DISALLOW_CONFIG_PRIVATE_DNS, user);
+    }
+
+    @Nullable
+    private UserHandle getVpnPrivateDnsUser(NetworkCapabilities capabilities) {
+        final int ownerUid = capabilities.getOwnerUid();
+        if (ownerUid == INVALID_UID) return null;
+        if (ownerUid != Process.SYSTEM_UID) return UserHandle.getUserHandleForUid(ownerUid);
+
+        // Built-in VPNs use the system UID for every user. Their UID ranges cover the
+        // user that started the VPN and may also cover that user's restricted profiles.
+        final Set<UidRange> ranges = capabilities.getUidRanges();
+        if (ranges == null || ranges.isEmpty()) return null;
+        final ArraySet<UserHandle> users = new ArraySet<>();
+        for (UidRange range : ranges) {
+            users.add(UserHandle.getUserHandleForUid(range.start));
+        }
+        if (users.size() == 1) return users.valueAt(0);
+        for (UserHandle user : users) {
+            if (!users.contains(mUserManager.getProfileParent(user))) return user;
+        }
+        return null;
+    }
+
     private void handlePerNetworkPrivateDnsConfig(NetworkAgentInfo nai, PrivateDnsConfig cfg) {
         // Private DNS only ever applies to networks that might provide
         // Internet access and therefore also require validation.
         if (!networkRequiresPrivateDnsValidation(nai)) return;
 
+        final PrivateDnsConfig networkConfig =
+                shouldDisablePrivateDnsForVpn(nai) ? new PrivateDnsConfig() : cfg;
+
         // Notify the NetworkAgentInfo/NetworkMonitor in case NetworkMonitor needs to cancel or
         // schedule DNS resolutions. If a DNS resolution is required the
         // result will be sent back to us.
-        nai.networkMonitor().notifyPrivateDnsChanged(cfg.toParcel());
+        nai.networkMonitor().notifyPrivateDnsChanged(networkConfig.toParcel());
 
         // With Private DNS bypass support, we can proceed to update the
         // Private DNS config immediately, even if we're in strict mode
         // and have not yet resolved the provider name into a set of IPs.
-        updatePrivateDns(nai, cfg);
+        updatePrivateDns(nai, networkConfig);
     }
 
     private void updatePrivateDns(NetworkAgentInfo nai, PrivateDnsConfig newCfg) {
@@ -7739,7 +7789,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     break;
                 }
                 case EVENT_PRIVATE_DNS_SETTINGS_CHANGED:
-                    handlePrivateDnsSettingsChanged();
+                    handlePrivateDnsSettingsChanged(false /* vpnOnly */);
+                    break;
+                case EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED:
+                    handlePrivateDnsSettingsChanged(true /* vpnOnly */);
                     break;
                 case EVENT_PRIVATE_DNS_VALIDATION_UPDATE:
                     handlePrivateDnsValidationUpdate(
