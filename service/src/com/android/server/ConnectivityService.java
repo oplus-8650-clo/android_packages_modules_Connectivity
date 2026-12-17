@@ -492,6 +492,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     // Matches Settings.Secure.VPN_ENFORCE_DNS on the platform.
     private static final String VPN_ENFORCE_DNS = "vpn_enforce_dns";
+    // Matches Settings.Global.PRIVATE_DNS_DISABLE_ON_WIFI on the platform.
+    private static final String PRIVATE_DNS_DISABLE_ON_WIFI = "private_dns_disable_on_wifi";
 
     private static final String DIAG_ARG = "--diag";
     public static final String SHORT_ARG = "--short";
@@ -1054,8 +1056,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
      */
     private static final int EVENT_GLOBAL_PROXY_CHANGED = 66;
 
-    /** A VPN Private DNS setting or user restriction changed. */
+    /** Transport-specific Private DNS settings changed. */
     private static final int EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED = 67;
+    private static final int EVENT_WIFI_PRIVATE_DNS_SETTINGS_CHANGED = 68;
 
     /**
      * Argument for {@link #EVENT_PROVISIONING_NOTIFICATION} to indicate that the notification
@@ -2723,10 +2726,13 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
         mSettingsObserver.observeForAllUsers(Settings.Secure.getUriFor(VPN_ENFORCE_DNS),
                 EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED);
+        mSettingsObserver.observe(Settings.Global.getUriFor(PRIVATE_DNS_DISABLE_ON_WIFI),
+                EVENT_WIFI_PRIVATE_DNS_SETTINGS_CHANGED);
         mUserAllContext.registerReceiver(new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 mHandler.sendEmptyMessage(EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED);
+                mHandler.sendEmptyMessage(EVENT_WIFI_PRIVATE_DNS_SETTINGS_CHANGED);
             }
         }, new IntentFilter(UserManager.ACTION_USER_RESTRICTIONS_CHANGED), null, mHandler);
     }
@@ -5589,7 +5595,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     break;
                 }
                 case EVENT_PRIVATE_DNS_CONFIG_RESOLVED: {
-                    if (nai == null || shouldDisablePrivateDnsForVpn(nai)) break;
+                    if (nai == null || shouldDisablePrivateDns(nai)) break;
 
                     updatePrivateDns(nai, (PrivateDnsConfig) msg.obj);
                     break;
@@ -5938,11 +5944,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
-    private void handlePrivateDnsSettingsChanged(boolean vpnOnly) {
+    private void handlePrivateDnsSettingsChanged(Predicate<NetworkAgentInfo> affected) {
         final PrivateDnsConfig cfg = mDnsManager.getPrivateDnsConfig();
 
         forEachNetworkAgentInfo(nai -> {
-            if (vpnOnly && (!nai.isVPN() || !nai.everConnected())) return;
+            if (!affected.test(nai)) return;
             handlePerNetworkPrivateDnsConfig(nai, cfg);
             if (networkRequiresPrivateDnsValidation(nai)) {
                 handleUpdateLinkProperties(nai, new LinkProperties(nai.linkProperties));
@@ -5950,8 +5956,19 @@ public class ConnectivityService extends IConnectivityManager.Stub
         });
     }
 
-    private boolean shouldDisablePrivateDnsForVpn(NetworkAgentInfo nai) {
-        if (!nai.isVPN() || !nai.everConnected()) return false;
+    private static boolean isWifiWithoutVpn(NetworkAgentInfo nai) {
+        // VPNs can inherit TRANSPORT_WIFI from their underlying network.
+        return !nai.isVPN() && nai.networkCapabilities.hasTransport(TRANSPORT_WIFI);
+    }
+
+    private boolean shouldDisablePrivateDns(NetworkAgentInfo nai) {
+        if (!nai.everConnected()) return false;
+        if (isWifiWithoutVpn(nai)) {
+            return Settings.Global.getInt(mContext.getContentResolver(),
+                    PRIVATE_DNS_DISABLE_ON_WIFI, 0) == 1
+                    && !mUserManager.hasUserRestriction(UserManager.DISALLOW_CONFIG_PRIVATE_DNS);
+        }
+        if (!nai.isVPN()) return false;
 
         final UserHandle user = getVpnPrivateDnsUser(nai.networkCapabilities);
         if (user == null) return false;
@@ -5988,7 +6005,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (!networkRequiresPrivateDnsValidation(nai)) return;
 
         final PrivateDnsConfig networkConfig =
-                shouldDisablePrivateDnsForVpn(nai) ? new PrivateDnsConfig() : cfg;
+                shouldDisablePrivateDns(nai) ? new PrivateDnsConfig() : cfg;
 
         // Notify the NetworkAgentInfo/NetworkMonitor in case NetworkMonitor needs to cancel or
         // schedule DNS resolutions. If a DNS resolution is required the
@@ -7789,10 +7806,14 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     break;
                 }
                 case EVENT_PRIVATE_DNS_SETTINGS_CHANGED:
-                    handlePrivateDnsSettingsChanged(false /* vpnOnly */);
+                    handlePrivateDnsSettingsChanged(nai -> true);
                     break;
                 case EVENT_VPN_PRIVATE_DNS_SETTINGS_CHANGED:
-                    handlePrivateDnsSettingsChanged(true /* vpnOnly */);
+                    handlePrivateDnsSettingsChanged(nai -> nai.everConnected() && nai.isVPN());
+                    break;
+                case EVENT_WIFI_PRIVATE_DNS_SETTINGS_CHANGED:
+                    handlePrivateDnsSettingsChanged(nai -> nai.everConnected()
+                            && isWifiWithoutVpn(nai));
                     break;
                 case EVENT_PRIVATE_DNS_VALIDATION_UPDATE:
                     handlePrivateDnsValidationUpdate(
